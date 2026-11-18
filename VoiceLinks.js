@@ -6,7 +6,7 @@
 // @description:en Makes RJ codes more useful.(8-bit RJCode supported.)
 // @match       *://*/*
 // @match       file:///*
-// @version     p-5.0.7
+// @version     p-5.0.8
 // @connect     dlsite.com
 // @connect     www.dlsite.com
 // @connect     media.ci-en.jp
@@ -56,6 +56,7 @@
         _s_sfw_remove_when_hover: true,
         _s_sfw_blur_transition: true,
         _s_dlsite_manual_cf_clearance: "",
+        _s_connection_check_rj: "RJ01755831",
 
         //信息显示设置
         _s_category_preset: "voice",
@@ -491,6 +492,37 @@
             zh_CN: "仅当匿名 DLSite 请求无法自动获取 cf_clearance 时使用。该值属于敏感凭据，只适用于当前浏览器与网络环境，请勿分享。留空可禁用。",
             zh_TW: "僅當匿名 DLSite 請求無法自動取得 cf_clearance 時使用。該值屬於敏感憑證，只適用於目前瀏覽器與網路環境，請勿分享。留空可停用。",
             en_US: "Used only when an anonymous DLSite request cannot obtain cf_clearance automatically. This is a sensitive credential tied to the current browser and network environment; do not share it. Leave empty to disable the fallback."
+        },
+
+        connection_check_rj: {
+            zh_CN: "连接检测作品编号",
+            zh_TW: "連線檢測作品編號",
+            en_US: "Connection test product ID"
+        },
+        connection_check_rj_tooltip: {
+            zh_CN: "初始化时使用该作品检测 API、AJAX 和 HTML 是否能返回有效信息。请填写正常在售的作品编号；留空或格式不正确时使用 RJ01755831。保存后刷新页面生效。",
+            zh_TW: "初始化時使用該作品檢測 API、AJAX 和 HTML 是否能傳回有效資訊。請填寫正常販售的作品編號；留空或格式不正確時使用 RJ01755831。儲存後重新整理頁面生效。",
+            en_US: "Tests whether API, AJAX and HTML return valid product data at startup. Use an available product ID; blank or invalid input uses RJ01755831. Save and reload the page to apply."
+        },
+        connection_check_menu: {
+            zh_CN: "{status}，点击查看说明",
+            zh_TW: "{status}，點擊查看說明",
+            en_US: "{status}, click for details"
+        },
+        connection_check_pending: {
+            zh_CN: "正在检测接口连接，请稍后查看",
+            zh_TW: "正在檢測介面連線，請稍後查看",
+            en_US: "Checking connections. Please check again shortly."
+        },
+        connection_check_failed: {
+            zh_CN: "无法正常连接部分接口，这可能导致部分信息无法正常获取",
+            zh_TW: "無法正常連線部分介面，這可能導致部分資訊無法正常取得",
+            en_US: "Some endpoints could not be accessed correctly. Some information may be unavailable."
+        },
+        connection_check_success: {
+            zh_CN: "所有接口连接正常",
+            zh_TW: "所有介面連線正常",
+            en_US: "All endpoint connections are working."
         },
 
         url_insert_mode: {
@@ -5705,7 +5737,7 @@
         },
         get_tag_no_longer_available: async function (rjCode) {
             let sale = await WorkPromise.getSale(rjCode);
-            if(sale) return;
+            if(sale !== false) return;
             return Popup.get_tag(localizePopup(localizationMap.tag_no_longer_available),
                 "tag-gray");
         },
@@ -5921,7 +5953,7 @@
                         container.insertBefore(tag, shadowTag);
                         shadowTag.remove();
                     }
-                });
+                }).catch(() => shadowTag.remove());
             }
             return container;
         },
@@ -6310,7 +6342,11 @@
 
                 //否则再次检查api1
                 const api = await WorkPromise.getWorkPromise(rjCode).api;
-                return api && api.is_sale !== undefined;
+                if(api && api.is_sale !== undefined) return true;
+
+                //API 没有作品记录时，以成功解析出的 HTML 标题补充判断。
+                const info = await WorkPromise.getWorkPromise(rjCode).info;
+                return typeof info?.title === "string" && info.title.trim().length > 0;
             }catch (e){
                 //说明是网络问题，删除缓存并返回true
                 delete work_promise[rjCode];
@@ -6373,11 +6409,17 @@
 
         getSale: async function(rjCode, checkAnnounce = true){
             const p = WorkPromise.getWorkPromise(rjCode);
-            let data = await p.api;
-            if(!checkAnnounce){
-                return data.is_sale;
+            const data = await p.api.catch(() => null);
+            const sale = typeof data?.is_sale === "boolean" ? data.is_sale : undefined;
+            if(sale === true || !checkAnnounce){
+                return sale;
             }
-            return data.is_sale || await WorkPromise.getAnnounce(rjCode);
+            try {
+                const announce = await WorkPromise.getAnnounce(rjCode);
+                return announce === true ? true : announce === false ? sale : undefined;
+            }catch (e) {
+                return undefined;
+            }
         },
 
         getDLCount: async function (rjCode) {
@@ -7715,6 +7757,12 @@
                                     title: localize(localizationMap.dlsite_manual_cf_clearance),
                                     id: "dlsite_manual_cf_clearance",
                                     tooltip: localize(localizationMap.dlsite_manual_cf_clearance_tooltip)
+                                },
+                                {
+                                    type: "input",
+                                    title: localize(localizationMap.connection_check_rj),
+                                    id: "connection_check_rj",
+                                    tooltip: localize(localizationMap.connection_check_rj_tooltip)
                                 }
                             ]
                         }
@@ -9894,6 +9942,73 @@
 
     //region 初始化加载
 
+    //连接检测独立运行，不占用弹窗请求队列，也不触发 Cloudflare 验证提示。
+    const DLSiteConnectionCheck = {
+        menuId: undefined,
+        states: {API: null, AJAX: null, HTML: null},
+
+        updateMenu() {
+            const status = Object.entries(this.states).map(([name, connected]) =>
+                `${connected === null ? "⏳" : connected ? "✔️" : "❌"}${name}`).join(" | ");
+            this.menuId = GM_registerMenuCommand(localizeFormat(localizationMap.connection_check_menu, {status}), () => {
+                const states = Object.values(this.states);
+                const message = states.includes(false) ? localizationMap.connection_check_failed :
+                    states.includes(null) ? localizationMap.connection_check_pending : localizationMap.connection_check_success;
+                window.alert(localize(message));
+            }, {id: this.menuId});
+        },
+
+        probe(name, url, rjCode) {
+            return new Promise(resolve => {
+                try {
+                    getXmlHttpRequest()({
+                        method: "GET",
+                        url,
+                        headers: {Accept: "text/xml", "Cache-Control": "no-cache"},
+                        anonymous: false,
+                        timeout: 15000,
+                        onload: response => {
+                            try {
+                                if(response.status !== 200) return resolve(false);
+                                if(name === "HTML") {
+                                    const dom = new DOMParser().parseFromString(Csp.createHTML(response.responseText), "text/html");
+                                    return resolve(!!dom.getElementById("work_name")?.textContent.trim());
+                                }
+                                const data = JSON.parse(response.responseText);
+                                resolve(name === "API" ? data?.[0]?.product_id === rjCode :
+                                    typeof data?.[rjCode]?.is_sale === "boolean");
+                            }catch (e) {
+                                resolve(false);
+                            }
+                        },
+                        onerror: () => resolve(false),
+                        ontimeout: () => resolve(false),
+                        onabort: () => resolve(false)
+                    });
+                }catch (e) {
+                    resolve(false);
+                }
+            });
+        },
+
+        start() {
+            this.updateMenu();
+            const input = settings._s_connection_check_rj.trim().toUpperCase();
+            const rjCode = isRjCode(input) ? input : settings.getDefaultValue("_s_connection_check_rj");
+            const urls = {
+                API: `https://www.dlsite.com/maniax/api/=/product.json?workno=${rjCode}`,
+                AJAX: `https://www.dlsite.com/maniax/product/info/ajax?product_id=${rjCode}&cdn_cache_min=1`,
+                HTML: `https://www.dlsite.com/maniax/work/=/product_id/${rjCode}.html`
+            };
+            for(const [name, url] of Object.entries(urls)) {
+                this.probe(name, url, rjCode).then(connected => {
+                    this.states[name] = connected;
+                    this.updateMenu();
+                });
+            }
+        }
+    };
+
     let isInit = false;
     let observing = false;
     function init () {
@@ -9910,6 +10025,7 @@
                 GM_registerMenuCommand("Notice - 公告", () => showUpdateNotice(true));
                 GM_registerMenuCommand("Home / Update - 主页 / 更新", () =>
                     GM_openInTab(IS_PREVIEW ? "https://sleazyfork.org/zh-CN/scripts/521128-voicelinks-preview" : "https://sleazyfork.org/zh-CN/scripts/456775-voicelinks", {active: true}));
+                DLSiteConnectionCheck.start();
             }
 
             document.addEventListener("securitypolicyviolation", function (e) {
