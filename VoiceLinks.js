@@ -6,7 +6,7 @@
 // @description:en Makes RJ codes more useful.(8-bit RJCode supported.)
 // @match       *://*/*
 // @match       file:///*
-// @version     p-5.0.8
+// @version     p-5.0.9
 // @connect     dlsite.com
 // @connect     www.dlsite.com
 // @connect     media.ci-en.jp
@@ -3713,15 +3713,19 @@
             //2024年10月05日
             //2024년 10월 05일（已去除空格）
             if (!dateStr.match(/\d{4}年\d{1,2}月\d{1,2}日/)
-                && !dateStr.match(/\d{4}년\d{1,2}월\d{1,2}일/)) {
+                && !dateStr.match(/\d{4}년\d{1,2}월\d{1,2}일/)
+                && !dateStr.match(/^\d{4}[/-]\d{1,2}[/-]\d{1,2}$/)) {
                 return null;
             }
             return new Date(nums[0], nums[1] - 1, nums[2]);
         },
         parseEnglishDateStr: function(dateStr, nums, lang){
-            //Oct/05/2024
-            if(!dateStr.match(/[a-zA-Z]{3}\/\d{1,2}\/\d{4}/)){
-                return null;
+            //兼容 Oct/05/2024 和新版预告页的 2024/Oct/05。
+            let parts = dateStr.match(/([a-zA-Z]{3})\/(\d{1,2})\/(\d{4})/);
+            if(!parts){
+                const yearFirst = dateStr.match(/(\d{4})\/([a-zA-Z]{3})\/(\d{1,2})/);
+                if(!yearFirst) return null;
+                parts = [yearFirst[0], yearFirst[2], yearFirst[3], yearFirst[1]];
             }
             const monthMap = {
                 "Jan": 0, "Feb": 1, "Mar": 2,
@@ -3729,9 +3733,10 @@
                 "Jul": 6, "Aug": 7, "Sep": 8,
                 "Oct": 9, "Nov": 10, "Dec": 11
             }
-            let monthStr = dateStr.substring(0, dateStr.indexOf("/")).toLowerCase();
+            let monthStr = parts[1].toLowerCase();
             monthStr = monthStr[0].toUpperCase() + monthStr.substring(1);
-            return new Date(nums[1], monthMap[monthStr], nums[0])
+            if(monthMap[monthStr] === undefined) return null;
+            return new Date(Number(parts[3]), monthMap[monthStr], Number(parts[2]));
         },
         parseSpanishDateStr: function (dateStr, nums, lang) {
             //10/05/2024
@@ -5656,7 +5661,7 @@
                     if(isAnnounce) e.style.setProperty("color", "gold", "important");
                     return e;
                 }), WorkPromise.getReleaseCountDownElement(rjCode).then(element => {
-                    element.style.setProperty("margin-left", "16px", "important");
+                    if(element) element.style.setProperty("margin-left", "16px", "important");
                     return element;
                 }));
 
@@ -6725,10 +6730,13 @@
             const info = await p.info;
             if(info && !info.is_announce && info.date) return [info.date.trim(), false];
             if(info && info.is_announce && info.dateAnnounce) return [info.dateAnnounce.trim(), true];
+            if(info?.is_announce) throw new Error("无法获取预计发售日期");
 
             //从api中查找发售时间
             let api = await p.api2;
             api = api.regist_date ? api : await p.api;
+            //预告作品的 regist_date 是登记时间，不能作为预计发售日期。
+            if(api.is_announce || api.is_ana === true) throw new Error("无法获取预计发售日期");
             WorkPromise.checkNotNull(api.regist_date)
 
             return [api.regist_date, api.is_announce];
@@ -6745,10 +6753,13 @@
 
         getUpdateDate: async function(rjCode) {
             const p = WorkPromise.getWorkPromise(rjCode);
-            const info = await p.info;
-            if(info["update"]) return info["update"].trim();
+            const info = await p.info.catch(() => null);
+            if(info?.update) return info.update.trim();
 
-            throw new Error();
+            //文件更新日志使用原作编号，保留接口返回的本地化日期格式。
+            return p._revision_date || (p._revision_date = WorkPromise.getTranslationInfo(rjCode)
+                .catch(() => ({}))
+                .then(trans => DLSite.getRevisionDatePromise(trans.original_workno || rjCode, info?.lang)));
         },
 
         getScenario: async function(rjCode) {
@@ -7164,7 +7175,7 @@
             }
 
             //获取发售预告时间
-            const work_date_ana = dom.querySelector("strong.work_date_ana");
+            const work_date_ana = dom.querySelector("strong.work_date_ana, .c-purchaseSideAnnounce .c-purchaseBox__value");
             if (work_date_ana) {
                 workInfo.dateAnnounce = work_date_ana.innerText;
                 //workInfo.img = "https://img.dlsite.jp/modpub/images2/ana/doujin/" + rj_group + "/" + rj + "_ana_img_main.jpg"
@@ -7198,13 +7209,14 @@
             let apiData = data;
             apiData.is_bonus = !data.is_sale && data.is_free && data.is_oly && data.wishlist_count === false;
             apiData.is_girls = (data.options && data.options.indexOf("OTM") >= 0) || (data.site_id === "girls");
+            if(typeof data.is_ana === "boolean") apiData.is_announce = data.is_ana;
 
             if(data.regist_date){
                 let reg_date = data.regist_date.replace(/-/g, '/');
                 let releaseDate = new Date(reg_date);
                 apiData.regist_timestamp = releaseDate.getTime();
                 apiData.regist_date = `${releaseDate.getFullYear()} / ${releaseDate.getMonth() + 1} / ${releaseDate.getDate()}`;
-                if(apiData.regist_timestamp > Date.now()){
+                if(data.is_ana === undefined && apiData.regist_timestamp > Date.now()){
                     apiData.is_announce = true;
                 }
             }
@@ -7214,13 +7226,14 @@
         parseApi2Data: function (rjCode, data) {
             const translation_info = data.translation_info ? data.translation_info : {};
             data.lang = DLSite.getLangCode(translation_info.lang);
+            if(typeof data.is_ana === "boolean") data.is_announce = data.is_ana;
 
             if(data.regist_date){
                 let reg_date = data.regist_date.replace(/-/g, '/');
                 let releaseDate = new Date(reg_date);
                 data.regist_timestamp = releaseDate.getTime();
                 data.regist_date = `${releaseDate.getFullYear()} / ${releaseDate.getMonth() + 1} / ${releaseDate.getDate()}`;
-                if(data.regist_timestamp > Date.now()){
+                if(data.is_ana === undefined && data.regist_timestamp > Date.now()){
                     data.is_announce = true;
                 }
             }
@@ -7255,12 +7268,25 @@
                 const workInfo = DLSite.parseWorkDOM(dom, rjCode);
                 workInfo.parentWork = DLSite.getParentWorkRjCode(resp.finalUrl);
                 workInfo.parentWork = workInfo.parentWork === rjCode ? null : workInfo.parentWork;
-                workInfo.is_announce = false;
+                workInfo.is_announce = !!workInfo.dateAnnounce || /\/announce\//.test(resp.finalUrl);
                 return workInfo;
             }
             else if (resp.readyState === 4 && resp.status === 404) {
                 return await DLSite.getAnnouncePromise(rjCode, DLSite.getParentWorkRjCode(resp.finalUrl));
             }
+        },
+
+        getRevisionDatePromise: async function (rjCode, locale = undefined, site = "maniax") {
+            const url = `https://www.dlsite.com/api/product/${site}/fetchRevision?product_id=${encodeURIComponent(rjCode)}&page=1` +
+                (locale ? `&locale=${encodeURIComponent(locale.replace(/-/g, "_"))}` : "");
+            const resp = await getHttpAsync(url);
+            if(resp.readyState !== 4 || resp.status !== 200) {
+                throw new Error(`无法获取${rjCode}的文件更新日志：${resp.status} ${resp.statusText}`);
+            }
+            const data = JSON.parse(resp.responseText);
+            const date = data?.success === true && Array.isArray(data.list) ? data.list[0]?.release_date : null;
+            if(typeof date !== "string" || !date.trim()) throw new Error("未获取到文件更新日志日期");
+            return date;
         },
 
         getApi2Promise: async function (rjCode, locale = undefined) {
@@ -7485,6 +7511,7 @@
                 _circle: undefined,
                 _translatable: undefined,
                 _translated_title: undefined,
+                _revision_date: undefined,
                 get info(){
                     return this._info ? this._info : this._info = DLSite.getHtmlPromise(rjCode);
                 },
